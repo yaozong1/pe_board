@@ -10,9 +10,9 @@
 #include "hardware_config.h"
 #include "mqtt_module.h"   // 复用 send_at_command / wait_for_ok / uart_read_response / modem_power_cycle / mqtt_init
 #include "motion_sensor.h" // 运动传感器自测
-#include "rs485_module.h"  // RS485 自测
+#include "ext_flash.h"     // plusV2: W25Q128 外置 Flash 自测
 #include "can_module.h"    // CAN 自测
-#include "battery_module.h"// 电池/ADC 自测
+#include "battery_module.h"// IBL ADC 自测
 #include "gnss_module.h"   // GNSS 自测（直接读UART）
 #include "gpio_module.h"   // IGN 光耦自测
 
@@ -28,11 +28,6 @@ typedef struct {
     // Motion
     bool motion_ok;
     float motion_mag;
-    // RS485
-    bool rs485_inited;
-    int  rs485_rx_bytes;
-    int  rs485_written;
-    bool rs485_pass;
     // CAN
     bool can_inited;
     bool can_started;
@@ -41,9 +36,16 @@ typedef struct {
     // GNSS
     bool gnss_uart_ok;
     int  gnss_bytes;
-    // Battery
-    bool battery_ok;
-    float battery_v;
+    // plusV2: 外置 SPI Flash
+    ext_flash_result_t flash;
+    // plusV2: LID 仅信息显示（需要人工按 S1）
+    int  lid_level;     // IO3, 1=开盖/S1 未按下, 0=S1 按下
+    // plusV2: TAMPER 环路（治具 IO7 翻转 J8.9，DUT IO8 检测），参与 PASS 判定
+    int  tamper_level;  // IO8, 1=J8.9 开路, 0=J8.9 接地（采样时刻电平，仅参考）
+    bool tamper_tested;
+    bool tamper_pass;
+    // plusV2: T6 高边输出由 t6_test_toggle_task 持续翻转，判定在治具侧 (IO6)
+    bool t6_toggling;
     // IBL (IO2) ADC
     uint32_t ibl_mv;
     bool     ibl_ok;
@@ -186,57 +188,6 @@ static bool selftest_motion(selftest_report_t *r)
     r->motion_mag = 0.0f;
     ESP_LOGW(TAG_ST, "Motion sensor read failed");
     return false;
-}
-
-static void selftest_rs485(selftest_report_t *r)
-{
-    r->rs485_inited = rs485_init(115200);
-    r->rs485_rx_bytes = 0;
-    r->rs485_written = -1;
-    r->rs485_pass = false;
-    if (!r->rs485_inited) {
-        ESP_LOGW(TAG_ST, "RS485 init failed");
-        return;
-    }
-    // 严格要求收到 01 02 03 04 05 06 07 08
-    const uint8_t patt[8] = {1,2,3,4,5,6,7,8};
-    int w = rs485_write(patt, sizeof(patt), pdMS_TO_TICKS(100));
-    r->rs485_written = w;
-    ESP_LOGI(TAG_ST, "RS485 write %d bytes", w);
-    uint8_t buf[64];
-    int total = 0;
-    TickType_t t0 = xTaskGetTickCount();
-    // 4秒总超时保护，确保测试必定在4秒内完成
-    const uint32_t rs485_total_timeout_ms = 4000;
-    ESP_LOGI(TAG_ST, "RS485: Waiting for response (timeout=%lums)...", (unsigned long)rs485_total_timeout_ms);
-    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(rs485_total_timeout_ms)) {
-        int n = rs485_read(buf + total, sizeof(buf) - total, pdMS_TO_TICKS(50));
-        if (n > 0) {
-            total += n;
-            r->rs485_rx_bytes = total;
-            // 滑动窗口匹配
-            for (int i = 0; i + 8 <= total; ++i) {
-                if (memcmp(buf + i, patt, 8) == 0) {
-                    r->rs485_pass = true;
-                    break;
-                }
-            }
-            if (r->rs485_pass) break;
-            if (total >= (int)sizeof(buf)) break;
-        }
-    }
-    
-    uint32_t elapsed = (xTaskGetTickCount() - t0) * portTICK_PERIOD_MS;
-    if (!r->rs485_pass) {
-        ESP_LOGW(TAG_ST, "RS485 test FAILED: timeout after %lums (no valid response)", (unsigned long)elapsed);
-    } else {
-        ESP_LOGI(TAG_ST, "RS485 test PASSED in %lums", (unsigned long)elapsed);
-    }
-    
-    // 清理RS485（带超时保护，确保不阻塞）
-    ESP_LOGI(TAG_ST, "RS485: Starting cleanup (deinit)...");
-    rs485_deinit();
-    ESP_LOGI(TAG_ST, "RS485: Cleanup completed");
 }
 
 static void selftest_can(selftest_report_t *r)
@@ -382,15 +333,31 @@ can_cleanup:
     ESP_LOGI(TAG_ST, "CAN: Test completed in %lums (pass=%d)", (unsigned long)elapsed_ms, r->can_pass);
 }
 
-static void selftest_battery(selftest_report_t *r)
+static void selftest_flash(selftest_report_t *r)
 {
-    static bool bat_inited = false;
-    if (!bat_inited) { battery_init(); bat_inited = true; }
-    float v = read_battery_voltage();
-    r->battery_v = v;
-    // EBL判定标准: 0.49V ±10% (0.441V - 0.539V)
-    r->battery_ok = (v >= 0.441f && v <= 0.539f);
-    ESP_LOGI(TAG_ST, "Battery voltage=%.2fV (ok=%d, expect 0.49V±10%%)", v, r->battery_ok);
+    ext_flash_selftest(&r->flash);
+    ESP_LOGI(TAG_ST, "EXT FLASH: JEDEC=%02X%02X%02X id_ok=%d rw_ok=%d -> %s",
+             r->flash.jedec[0], r->flash.jedec[1], r->flash.jedec[2],
+             r->flash.id_ok, r->flash.rw_ok, r->flash.pass ? "PASS" : "FAIL");
+}
+
+static void selftest_inputs_info(selftest_report_t *r)
+{
+    // LID 仅采样电平做信息显示
+    r->lid_level = lid_get_level();
+    r->tamper_level = tamper_get_level();
+    r->t6_toggling = true;  // t6_test_toggle_task 在 app_main 中启动，判定在治具侧
+    ESP_LOGI(TAG_ST, "LID_OPEN_DET(IO3)=%d  TAMPER(IO8)=%d  T6: toggling (judged by jig IO6)",
+             r->lid_level, r->tamper_level);
+}
+
+static void selftest_tamper(selftest_report_t *r)
+{
+    // 治具 IO7 每100ms 翻转 2N7002，1秒内应看到 IO8 的 1->0 和 0->1
+    r->tamper_tested = true;
+    ESP_LOGI(TAG_ST, "Testing TAMPER loop (timeout=1000ms)...");
+    r->tamper_pass = tamper_test_detect_toggle(1000);
+    ESP_LOGI(TAG_ST, "TAMPER loop: %s", r->tamper_pass ? "PASS" : "FAIL");
 }
 
 static void selftest_gnss(selftest_report_t *r)
@@ -428,12 +395,17 @@ static void selftest_ign(selftest_report_t *r)
 
 static void selftest_ibl(selftest_report_t *r)
 {
-    // 读取 IO2 的 ADC 电压 (mV)
+    // 读取 IO2 的 ADC 电压 (mV)；plusV2 起 battery_init() 只配置 IO2 通道
+    static bool adc_inited = false;
+    if (!adc_inited) { battery_init(); adc_inited = true; }
     r->ibl_mv = read_io2_voltage_mv();
     
-    // IBL 电压应在 2.2V - 2.5V 范围内 (2200mV - 2500mV)
-    uint32_t lower = 2200;  // 2.2V
-    uint32_t upper = 2500;  // 2.5V
+    // plusV2 新治具: VBAT = AMS1117-ADJ 4.0V - SS14 ≈ 3.6~3.75V，
+    // IBL = VBAT x 330k/(100k+330k)，治具 VBAT 实测约 3.9V -> IBL ≈ 2.99V
+    // 判定窗口 2750~3150mV（对应 VBAT ≈ 3.6~4.1V）
+    // 注意：治具 R65 必须 DNP，否则 K10 输入阻抗(~110k)会把 IBL 拉到 ~1.76V
+    uint32_t lower = 2750;  // 2.75V
+    uint32_t upper = 3150;  // 3.15V
     r->ibl_ok = (r->ibl_mv >= lower && r->ibl_mv <= upper);
     
     ESP_LOGI(TAG_ST, "IBL (IO2) = %lu mV (ok=%d, range=%lu-%lu)", 
@@ -449,142 +421,93 @@ static void print_summary(const selftest_report_t *r)
         "  \"eg915_ok\": %s,\n"
         "  \"eg915_imei\": \"%s\",\n"
         "  \"eg915_iccid\": \"%s\",\n"
+        "  \"hw\": \"plusV2\",\n"
         "  \"motion\": { \"ok\": %s, \"mag\": %.3f },\n"
-    "  \"rs485\": { \"inited\": %s, \"written\": %d, \"rx_bytes\": %d, \"pass\": %s },\n"
-    "  \"can\": { \"inited\": %s, \"started\": %s, \"state\": %d, \"pass\": %s },\n"
+        "  \"can\": { \"inited\": %s, \"started\": %s, \"state\": %d, \"pass\": %s },\n"
         "  \"gnss\": { \"uart_ok\": %s, \"bytes\": %d },\n"
-        "  \"battery\": { \"ok\": %s, \"voltage\": %.2f },\n"
-        "  \"ibl_mv\": %lu,\n"
-        "  \"ign\": { \"tested\": %s, \"pass\": %s }\n"
+        "  \"flash\": { \"pass\": %s, \"jedec\": \"%02X%02X%02X\", \"id_ok\": %s, \"rw_ok\": %s },\n"
+        "  \"ibl\": { \"pass\": %s, \"mv\": %lu },\n"
+        "  \"ign\": { \"tested\": %s, \"pass\": %s },\n"
+        "  \"lid\": { \"level\": %d },\n"
+        "  \"tamper\": { \"level\": %d, \"tested\": %s, \"pass\": %s },\n"
+        "  \"t6\": { \"tested\": false, \"toggling\": %s }\n"
         "}\n",
         r->eg915_ok ? "true" : "false",
         r->eg915_imei,
         r->eg915_iccid,
         r->motion_ok ? "true" : "false", r->motion_mag,
-    r->rs485_inited ? "true" : "false", r->rs485_written, r->rs485_rx_bytes, r->rs485_pass ? "true" : "false",
-    r->can_inited ? "true" : "false", r->can_started ? "true" : "false", r->can_state, r->can_pass ? "true" : "false",
+        r->can_inited ? "true" : "false", r->can_started ? "true" : "false", r->can_state, r->can_pass ? "true" : "false",
         r->gnss_uart_ok ? "true" : "false", r->gnss_bytes,
-        r->battery_ok ? "true" : "false", r->battery_v,
-        (unsigned long)r->ibl_mv,
-        r->ign_tested ? "true" : "false", r->ign_pass ? "true" : "false"
+        r->flash.pass ? "true" : "false", r->flash.jedec[0], r->flash.jedec[1], r->flash.jedec[2],
+        r->flash.id_ok ? "true" : "false", r->flash.rw_ok ? "true" : "false",
+        r->ibl_ok ? "true" : "false", (unsigned long)r->ibl_mv,
+        r->ign_tested ? "true" : "false", r->ign_pass ? "true" : "false",
+        r->lid_level,
+        r->tamper_level, r->tamper_tested ? "true" : "false", r->tamper_pass ? "true" : "false",
+        r->t6_toggling ? "true" : "false"
     );
 }
 
 static void print_human_summary(const selftest_report_t *r)
 {
-    bool rs485_ok = r->rs485_pass; // 严格要求收到 01..08
     bool can_ok   = r->can_pass;   // 严格要求收到 01..08
     bool ign_ok   = r->ign_pass;   // IGN光耦测试通过
-    bool overall  = r->eg915_ok && r->motion_ok && rs485_ok && can_ok && r->gnss_uart_ok && r->battery_ok && r->ibl_ok && ign_ok;
+    bool overall  = r->eg915_ok && r->motion_ok && can_ok && r->gnss_uart_ok && r->flash.pass && r->ibl_ok && ign_ok && r->tamper_pass;
 
     ESP_LOGI(TAG_ST, "================= SELFTEST RESULT =================");
     ESP_LOGI(TAG_ST, "EG915       : %s", r->eg915_ok     ? "PASS" : "FAIL");
     ESP_LOGI(TAG_ST, "Motion      : %s (|a|=%.3fg)", r->motion_ok ? "PASS" : "FAIL", r->motion_mag);
-    ESP_LOGI(TAG_ST, "RS485       : %s (written=%d, rx=%d)", rs485_ok ? "PASS" : "FAIL", r->rs485_written, r->rs485_rx_bytes);
     ESP_LOGI(TAG_ST, "CAN         : %s (inited=%d, started=%d, state=%d)", can_ok ? "PASS" : "FAIL", r->can_inited, r->can_started, r->can_state);
     ESP_LOGI(TAG_ST, "GNSS UART   : %s (bytes=%d)", r->gnss_uart_ok ? "PASS" : "FAIL", r->gnss_bytes);
-    ESP_LOGI(TAG_ST, "Battery/ADC : %s (V=%.2f)", r->battery_ok ? "PASS" : "FAIL", r->battery_v);
+    ESP_LOGI(TAG_ST, "EXT Flash   : %s (JEDEC=%02X%02X%02X)", r->flash.pass ? "PASS" : "FAIL", r->flash.jedec[0], r->flash.jedec[1], r->flash.jedec[2]);
+    ESP_LOGI(TAG_ST, "IBL (IO2)   : %s (%lu mV)", r->ibl_ok ? "PASS" : "FAIL", (unsigned long)r->ibl_mv);
     ESP_LOGI(TAG_ST, "IGN Opto    : %s", ign_ok ? "PASS" : "FAIL");
+    ESP_LOGI(TAG_ST, "TAMPER loop : %s (level=%d)", r->tamper_pass ? "PASS" : "FAIL", r->tamper_level);
+    ESP_LOGI(TAG_ST, "LID (S1)    : %d (info only)", r->lid_level);
+    ESP_LOGI(TAG_ST, "T6_OUT      : toggling, judged by jig (IO6)");
     ESP_LOGI(TAG_ST, "---------------------------------------------------");
     ESP_LOGI(TAG_ST, "OVERALL     : %s", overall ? "PASS" : "FAIL");
-}
-
-// 在COM6(USB-JTAG)上输出清晰的格式化表格,便于用户直接通过串口查看
-static void print_com6_formatted_result(const selftest_report_t *r)
-{
-    bool rs485_ok = r->rs485_pass;
-    bool can_ok   = r->can_pass;
-    bool ign_ok   = r->ign_pass;
-    bool overall  = r->eg915_ok && r->motion_ok && rs485_ok && can_ok && r->gnss_uart_ok && r->battery_ok && ign_ok;
-
-    // 使用ESP_LOGI输出格式化表格,确保在COM6上可见
-    ESP_LOGI(TAG_ST, "========== FORMATTED REPORT START ==========");
-    ESP_LOGI(TAG_ST, " ");
-    ESP_LOGI(TAG_ST, "╔═══════════════════════════════════════════════════════════════╗");
-    ESP_LOGI(TAG_ST, "║              PE BOARD FACTORY SELF-TEST REPORT                ║");
-    ESP_LOGI(TAG_ST, "╠═══════════════════════════════════════════════════════════════╣");
-    ESP_LOGI(TAG_ST, "║ Test Item          │ Result  │ Details                        ║");
-    ESP_LOGI(TAG_ST, "╟────────────────────┼─────────┼────────────────────────────────╢");
-    
-    ESP_LOGI(TAG_ST, "║ EG915 Module       │ %-7s │ AT command response            ║", 
-           r->eg915_ok ? "PASS" : "FAIL");
-    
-    ESP_LOGI(TAG_ST, "║ Motion Sensor      │ %-7s │ Magnitude: %.3f g             ║", 
-           r->motion_ok ? "PASS" : "FAIL", r->motion_mag);
-    
-    ESP_LOGI(TAG_ST, "║ RS485 Loopback     │ %-7s │ TX:%d RX:%d bytes            ║", 
-           rs485_ok ? "PASS" : "FAIL", r->rs485_written, r->rs485_rx_bytes);
-    
-    ESP_LOGI(TAG_ST, "║ CAN Bus Loopback   │ %-7s │ Init:%d Start:%d State:%d     ║", 
-           can_ok ? "PASS" : "FAIL", r->can_inited, r->can_started, r->can_state);
-    
-    ESP_LOGI(TAG_ST, "║ GNSS UART          │ %-7s │ Received: %d bytes            ║", 
-           r->gnss_uart_ok ? "PASS" : "FAIL", r->gnss_bytes);
-    
-    ESP_LOGI(TAG_ST, "║ Battery Voltage    │ %-7s │ Voltage: %.2f V               ║", 
-           r->battery_ok ? "PASS" : "FAIL", r->battery_v);
-           
-    ESP_LOGI(TAG_ST, "║ IBL (IO2)          │ %-7s │ %4lu mV (2200-2500 range)     ║", 
-           r->ibl_ok ? "PASS" : "FAIL", (unsigned long)r->ibl_mv);
-    
-    ESP_LOGI(TAG_ST, "║ IGN Optocoupler    │ %-7s │ Signal transition detected     ║", 
-           ign_ok ? "PASS" : "FAIL");
-    
-    ESP_LOGI(TAG_ST, "╠════════════════════╧═════════╧════════════════════════════════╣");
-    ESP_LOGI(TAG_ST, "║ OVERALL RESULT:  %-44s  ║", 
-           overall ? "✓ ALL TESTS PASSED" : "✗ SOME TESTS FAILED");
-    ESP_LOGI(TAG_ST, "╚═══════════════════════════════════════════════════════════════╝");
-    ESP_LOGI(TAG_ST, " ");
-    
-    // 额外输出调试详情(如果有失败项)
-    if (!overall) {
-        ESP_LOGI(TAG_ST, "┌─── FAILURE DETAILS ───────────────────────────────────────────┐");
-        if (!r->eg915_ok)     ESP_LOGI(TAG_ST, "│ ✗ EG915: No AT response - check module power/UART connection │");
-        if (!r->motion_ok)    ESP_LOGI(TAG_ST, "│ ✗ Motion: Sensor read failed - check I2C connection          │");
-        if (!rs485_ok)        ESP_LOGI(TAG_ST, "│ ✗ RS485: Pattern mismatch - check loopback wiring            │");
-        if (!can_ok)          ESP_LOGI(TAG_ST, "│ ✗ CAN: Loopback failed - check bus termination/GPIO41        │");
-        if (!r->gnss_uart_ok) ESP_LOGI(TAG_ST, "│ ✗ GNSS: No data received - check module power/UART           │");
-        if (!r->battery_ok)   ESP_LOGI(TAG_ST, "│ ✗ Battery: Low voltage - check ADC/power supply              │");
-        if (!ign_ok)          ESP_LOGI(TAG_ST, "│ ✗ IGN: No transition - check optocoupler/jig connection      │");
-        ESP_LOGI(TAG_ST, "└───────────────────────────────────────────────────────────────┘");
-        ESP_LOGI(TAG_ST, " ");
-    }
-    ESP_LOGI(TAG_ST, "========== FORMATTED REPORT END ==========");
 }
 
 // 将 JSON 摘要通过 UART0 的 U0TXD/U0RXD(43/44) 发送给治具
 static void emit_summary_over_uart0(const selftest_report_t *r)
 {
     // 构造与 print_summary 相同的 JSON 文本
-    char json_buf[512];
+    char json_buf[1024];
     int n = snprintf(json_buf, sizeof(json_buf),
         "SELFTEST SUMMARY:\n"
         "{\n"
         "  \"eg915_ok\": %s,\n"
         "  \"eg915_imei\": \"%s\",\n"
         "  \"eg915_iccid\": \"%s\",\n"
+        "  \"hw\": \"plusV2\",\n"
         "  \"motion\": { \"ok\": %s, \"mag\": %.3f },\n"
-        "  \"rs485\": { \"inited\": %s, \"written\": %d, \"rx_bytes\": %d, \"pass\": %s },\n"
         "  \"can\": { \"inited\": %s, \"started\": %s, \"state\": %d, \"pass\": %s },\n"
         "  \"gnss\": { \"uart_ok\": %s, \"bytes\": %d },\n"
-        "  \"battery\": { \"ok\": %s, \"voltage\": %.2f },\n"
-        "  \"ibl_mv\": %lu,\n"
-        "  \"ign\": { \"tested\": %s, \"pass\": %s }\n"
+        "  \"flash\": { \"pass\": %s, \"jedec\": \"%02X%02X%02X\", \"id_ok\": %s, \"rw_ok\": %s },\n"
+        "  \"ibl\": { \"pass\": %s, \"mv\": %lu },\n"
+        "  \"ign\": { \"tested\": %s, \"pass\": %s },\n"
+        "  \"lid\": { \"level\": %d },\n"
+        "  \"tamper\": { \"level\": %d, \"tested\": %s, \"pass\": %s },\n"
+        "  \"t6\": { \"tested\": false, \"toggling\": %s }\n"
         "}\n",
         r->eg915_ok ? "true" : "false",
         r->eg915_imei,
         r->eg915_iccid,
         r->motion_ok ? "true" : "false", r->motion_mag,
-        r->rs485_inited ? "true" : "false", r->rs485_written, r->rs485_rx_bytes, r->rs485_pass ? "true" : "false",
         r->can_inited ? "true" : "false", r->can_started ? "true" : "false", r->can_state, r->can_pass ? "true" : "false",
         r->gnss_uart_ok ? "true" : "false", r->gnss_bytes,
-        r->battery_ok ? "true" : "false", r->battery_v,
-        (unsigned long)r->ibl_mv,
-        r->ign_tested ? "true" : "false", r->ign_pass ? "true" : "false"
+        r->flash.pass ? "true" : "false", r->flash.jedec[0], r->flash.jedec[1], r->flash.jedec[2],
+        r->flash.id_ok ? "true" : "false", r->flash.rw_ok ? "true" : "false",
+        r->ibl_ok ? "true" : "false", (unsigned long)r->ibl_mv,
+        r->ign_tested ? "true" : "false", r->ign_pass ? "true" : "false",
+        r->lid_level,
+        r->tamper_level, r->tamper_tested ? "true" : "false", r->tamper_pass ? "true" : "false",
+        r->t6_toggling ? "true" : "false"
     );
     if (n <= 0) return;
 
-    // 独立安装 UART0 驱动到 43/44，发送后删除，避免与 RS485/其他占用长期冲突
+    // 独立安装 UART0 驱动到 43/44，发送后删除
     uart_config_t cfg = {
         .baud_rate = 115200,
         .data_bits = UART_DATA_8_BITS,
@@ -594,17 +517,6 @@ static void emit_summary_over_uart0(const selftest_report_t *r)
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    // 若 UART0 之前被其他模块占用/删除，重新安装；失败则放弃透传
-    // 为避免 RS485 总线上也出现同样的数据：
-    // 1) 显式复位 RS485_TX_PIN 的矩阵映射，避免残留的 UART0 TX 映射仍驱动 GPIO10
-    // 2) 临时拉低 RS_EN（若存在），让收发器进入接收/高阻状态
-    int rs_en_prev = -1;
-#ifdef RS_EN
-    rs_en_prev = gpio_get_level(RS_EN);
-    gpio_set_level(RS_EN, 0);
-#endif
-    gpio_reset_pin(RS485_TX_PIN);
-
     if (uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0) == ESP_OK) {
         uart_param_config(UART_NUM_0, &cfg);
         uart_set_pin(UART_NUM_0, U0TXD_PIN, U0RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
@@ -613,11 +525,6 @@ static void emit_summary_over_uart0(const selftest_report_t *r)
         uart_driver_delete(UART_NUM_0);
     }
 
-#ifdef RS_EN
-    if (rs_en_prev >= 0) {
-        gpio_set_level(RS_EN, rs_en_prev);
-    }
-#endif
 }
 
 static void wait_for_gui_ack_once(void)
@@ -678,13 +585,14 @@ void Selftest_task(void *pv)
     }
     
     selftest_motion(&rep);
-    selftest_rs485(&rep);
     selftest_can(&rep);
-    selftest_battery(&rep);
+    selftest_flash(&rep);
     // 采集 IBL (IO2) 电压
     selftest_ibl(&rep);
     selftest_gnss(&rep);
     selftest_ign(&rep);
+    selftest_tamper(&rep);
+    selftest_inputs_info(&rep);
 
     // 等待 GUI ACK 后再输出（无限等待，严格满足“收到ACK才发”）
     if (uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0) == ESP_OK) {

@@ -14,8 +14,7 @@ void battery_init(void)
 {
     // 初始化 ADC
     adc1_config_width(ADC_WIDTH_BIT_12);
-    adc1_config_channel_atten(ADC1_CHANNEL, ADC_ATTEN_DB_11);
-    // 同时配置 IO2 对应的 ADC 通道以便 IBL 采样
+    // plusV2: ADC1_CHANNEL 已指向 IO2 (IBL)。IO1 现在是 W25Q128 的 CS，绝不能配置成 ADC。
     adc1_config_channel_atten(ADC1_CHANNEL_1, ADC_ATTEN_DB_11);
     adc_chars = calloc(1, sizeof(esp_adc_cal_characteristics_t));
     esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, adc_chars);

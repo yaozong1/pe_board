@@ -10,5 +10,6 @@ idf_component_register(
               "gpio_module.c"
               "timer_module.c"
               "can_module.c"
+              "ext_flash.c"
        INCLUDE_DIRS ""
 )

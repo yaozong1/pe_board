@@ -29,6 +29,9 @@ void app_main(void)
     
     // 启动IM光耦测试任务（持续每100ms翻转IO36）
     xTaskCreate(im_test_toggle_task, "im_toggle", 2048, NULL, 3, NULL);
+
+    // plusV2: 启动 T6 高边输出测试任务（每100ms翻转 IO36，治具 IO6 检测）
+    xTaskCreate(t6_test_toggle_task, "t6_toggle", 2048, NULL, 3, NULL);
     
     xTaskCreate(Selftest_task, "selftest_task", 4096, NULL, 10, NULL);
     ESP_LOGI(TAG, "Self-test task created: selftest_task (SELFTEST=1)");
@@ -52,12 +55,14 @@ void app_main(void)
         ESP_LOGE(TAG, "CAN init failed");
     }
 
-    // 1.2 初始化 RS485（UART 封装），默认 115200 波特率
+    // 1.2 RS485：plusV2 上 MCU 侧已断开（IO9/IO10 现为 Modem_EN/3V3_LDO_EN），禁止初始化
+#if ENABLE_RS485
     if (!rs485_init(115200)) {
         ESP_LOGE(TAG, "RS485 init failed");
     } else {
         ESP_LOGI(TAG, "RS485 initialized");
     }
+#endif
     
     // 2. 初始化GNSS模块
     gnss_init();
@@ -103,6 +108,7 @@ void app_main(void)
             can_tick_1s = 0;
         }
 
+#if ENABLE_RS485
         // 每2秒发送一次 RS485 测试数据，并尝试读取回环/对端回应
         static int rs485_tick_1s = 0;
         static uint32_t rs485_counter = 0;
@@ -139,6 +145,7 @@ void app_main(void)
                 }
             }
         }
+#endif // ENABLE_RS485
 
         // 读取 ADC 值进行电池监控
         uint32_t adc_reading = read_adc_raw();
